@@ -1,0 +1,79 @@
+# Project 5: Mixtape Bug Hunt — Submission
+
+## AI Usage
+
+I used an AI coding assistant (Claude Code) throughout this project, mostly for **navigation and verification**, not for guessing fixes.
+
+- **Codebase orientation.** I had the assistant read every service and route file in parallel and summarize each module's responsibility, then I confirmed each summary against the code myself. This is how I built the codebase map below.
+- **Understanding a suspicious construct.** For Issue #3 I asked it to explain *why* an `outerjoin` against `song_tags` returns one row per tag, and whether SQLAlchemy would deduplicate. Its first answer ("the ORM auto-dedupes single entities") was only *half* right — I verified it myself by running raw SQL (`SELECT ... LEFT OUTER JOIN song_tags`) which returned **3 rows** for a 3-tag song, while the legacy `Query.all()` returned 1. That verification changed my root-cause writeup: the duplicate is real at the SQL layer but currently *masked* by SQLAlchemy 2.0's legacy-`Query` entity uniquing. I would not have caught the nuance if I'd trusted the AI's summary alone.
+- **datetime semantics.** For Issue #1 I confirmed with the assistant that Python's `datetime.weekday()` returns `6` for Sunday (vs `isoweekday()` returning `7`), then verified by reading the failing test's dates (`2024-06-16` is a Sunday).
+- **Reproduction scripting.** I used it to write the small throwaway `flask`-context scripts that drove each service function directly (e.g. calling `get_friends_listening_now(kenji.id)`), which was faster than firing HTTP requests.
+- **Where I drove, not the AI.** Every root cause below was confirmed by me reproducing the bug against the seeded DB *before* any code changed, and by re-running the reproduction after the fix. The AI never diagnosed a bug I hadn't already reproduced.
+
+---
+
+## Codebase Map
+
+*(Written during Milestone 1, before touching any bug.)*
+
+Mixtape is a Flask JSON API for a social music app. It uses the **application-factory** pattern and a clean **route → service → model** layering.
+
+### Main files and their roles
+
+- **`app.py`** — Flask application factory (`create_app`). Configures the SQLite DB, initializes the shared `db = SQLAlchemy()` object, registers the four blueprints under URL prefixes (`/songs`, `/playlists`, `/users`, `/feed`), and calls `db.create_all()`. **Important:** the app must be started with `FLASK_APP=app:create_app flask run`, not `python app.py`, to avoid a double-import of `db`.
+- **`models.py`** — Six SQLAlchemy models plus three association tables:
+  - `User`, `Song`, `Tag`, `ListeningEvent`, `Rating`, `Playlist`, `Notification`.
+  - `friendships` — symmetric many-to-many self-join on `User` (each friendship is inserted **both directions** in the seed).
+  - `song_tags` — many-to-many between `Song` and `Tag`.
+  - `playlist_entries` — many-to-many between `Playlist` and `Song`, but with **extra columns** `position` (explicit ordering, not insertion order), `added_by`, and `added_at`. Songs in a playlist have a deliberate position.
+  - `Rating` has a `UniqueConstraint(user_id, song_id)` — a user can rate a song at most once (re-rating updates the score).
+- **`routes/`** — Thin HTTP layer. Each route parses input, calls exactly one service function, and formats the JSON response. Routes translate service `ValueError`s into 400/404 responses. No business logic lives here.
+  - `songs.py`: `/search`, `/<id>`, `/<id>/rate` (POST), `/<id>/listen` (POST).
+  - `playlists.py`: create, get detail, get songs, add song (POST).
+  - `users.py`: get user, `/<id>/streak`, `/<id>/notifications`, mark notification read.
+  - `feed.py`: `/<id>/listening-now`, `/<id>/activity`.
+- **`services/`** — All business logic. This is where the five bugs live.
+  - `streak_service.py` — `record_listening_event` (creates a `ListeningEvent` + updates streak) and `update_listening_streak` (the consecutive-day counter).
+  - `feed_service.py` — `get_friends_listening_now` (recent, thresholded) and `get_activity_feed` (most-recent-N, unthresholded).
+  - `search_service.py` — `search_songs` (title/artist ILIKE match) and `get_song`.
+  - `notification_service.py` — `create_notification`, `add_to_playlist` (adds song + notifies sharer), `rate_song` (saves/updates a rating), `get_notifications`, `mark_as_read`.
+  - `playlist_service.py` — `create_playlist`, `get_playlist_songs` (ordered by `position`), `get_playlist`, `get_user_playlists`.
+- **`seed_data.py`** — Drops/recreates all tables and inserts 5 users with friendships, 13 songs (with 0 / 1 / 3+ tags to expose the search bug), 3 playlists, recent + stale listening events, streak state, and one existing playlist-add notification (so the *working* notification pattern is visible for Issue #4).
+- **`tests/`** — pytest suites for streaks, search, and playlists. Each uses an in-memory SQLite DB. Several tests are written to **fail** against the buggy code and pass once fixed.
+
+### Data flow — "a friend adds my song to a playlist and I get notified"
+
+1. `POST /playlists/<playlist_id>/songs` with `{song_id, added_by}` hits `add_song` in `routes/playlists.py`.
+2. The route validates the body and calls `add_to_playlist(playlist_id, song_id, added_by)` in `notification_service.py`.
+3. `add_to_playlist` loads the `Song`, the adder `User`, and the `Playlist`; appends the song to `playlist.songs` (via the `playlist_entries` association) if not already present; commits.
+4. It then checks `if song.shared_by != added_by_user_id:` and, if so, calls `create_notification(user_id=song.shared_by, type="song_added_to_playlist", body=...)`.
+5. `create_notification` persists a `Notification` row for the original sharer. Later, `GET /users/<sharer_id>/notifications` → `get_notifications` returns it.
+
+This "act, then notify the sharer if it wasn't the sharer themselves" pattern is the template that Issue #4's `rate_song` was *missing*.
+
+### Patterns I noticed
+
+- Every route delegates immediately to one service function; validation/formatting in routes, logic in services.
+- Services raise `ValueError` for not-found/invalid input; routes map those to HTTP errors.
+- Timestamps are stored as timezone-aware UTC (`datetime.now(timezone.utc)`), and streak code defensively re-attaches `tzinfo=timezone.utc` to naive values read back from SQLite.
+- Association tables carry real data (`position`, `added_by`) — the schema encodes intent, so ordering bugs (Issue #5) are logic bugs, not schema bugs.
+
+---
+
+## Reproduction Summary (Milestone 2)
+
+All bugs were reproduced against the seeded DB / test suite before any code change:
+
+| # | Reproduction |
+|---|---|
+| 1 | `pytest tests/test_streaks.py::test_streak_increments_on_sunday` → FAIL (streak 1, expected 2). |
+| 2 | `get_friends_listening_now(kenji)` → shows nova "listening now" from **122 min** ago. |
+| 3 | Raw `LEFT OUTER JOIN song_tags` returns **3 rows** for the 3-tag song (masked to 1 by legacy `Query` uniquing). |
+| 4 | `rate_song(darius, simone's_song, 5)` → simone's notification count stays **0**. |
+| 5 | `pytest tests/test_playlists.py::test_playlist_returns_all_songs` → FAIL (returns 4 of 5). |
+
+---
+
+## Root Cause Analysis
+
+<!-- RCA entries added per-fix below -->
