@@ -96,4 +96,14 @@ All bugs were reproduced against the seeded DB / test suite before any code chan
 
 **My fix and side-effect check.** Changed `songs[:-1]` to `songs` so all rows are returned. Side-effect check: re-ran `tests/test_playlists.py` — all 3 pass, including `test_empty_playlist_returns_empty_list` (an empty playlist now correctly returns `[]`; note the old `[:-1]` on an empty list also happened to yield `[]`, so the empty case was never the failing one — only non-empty playlists lost a song). Ordering is preserved since I did not touch the `ORDER BY position`.
 
+### Issue #2 — Friends Listening Now shows people from yesterday
+
+**How I reproduced it.** I drove `get_friends_listening_now` directly against the seeded DB for each user. For **kenji** (friends: aaliya, nova) the feed returned **nova, listened 122 minutes ago** — someone from two hours back showing up under "listening *now*." The seed's own comments confirm the intent: recent events (past ~30 min) *should* appear; events "1–14 days ago" should *not*. Nova's own feed hid the bug because all of nova's friends had a fresh (<30 min) event that shadowed their stale ones — the bug only surfaces for a user whose friend's *most recent* event is stale, which is exactly kenji↔nova.
+
+**How I found the root cause.** Route `GET /feed/<id>/listening-now` → `get_friends_listening_now` in `services/feed_service.py`. The query filters `ListeningEvent.listened_at >= cutoff`, where `cutoff = now - RECENT_THRESHOLD`. The logic is sound; the tunable is the module constant. Reading the top of the file, `RECENT_THRESHOLD = timedelta(hours=24)` was clearly the culprit — a 24-hour window is "listened in the last day," which is exactly "people from yesterday," not "listening now."
+
+**The root cause.** `RECENT_THRESHOLD` was set to `timedelta(hours=24)`. "Listening now" is meant to be a live/near-live signal (minutes), but a 24-hour cutoff admits any event within the past day. So a friend who listened hours ago (kenji's feed showing nova at 122 min) was reported as currently listening. The distinction matters because `get_activity_feed` already exists as the *unthresholded* "recent history" view — `listening-now` is supposed to be the short, live window, and the two had collapsed into the same thing.
+
+**My fix and side-effect check.** Changed `RECENT_THRESHOLD` to `timedelta(minutes=30)`, matching the seed data's stated "past 30 minutes" intent for the live feed. After the fix: kenji's feed returns **0** (nova's 122-min event is correctly excluded), while nova's feed still returns its 3 friends whose events are 18/23/28 min old — i.e. the genuinely-recent entries on the *near* side of the boundary are retained. Side-effect check: `get_activity_feed` is untouched and still returns the most-recent-N history regardless of age, so the "recent activity" view keeps working; only the live feed tightened.
+
 
