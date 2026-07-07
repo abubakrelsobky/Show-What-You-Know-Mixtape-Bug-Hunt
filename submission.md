@@ -141,4 +141,26 @@ Side-effect check: verified against the seeded DB that (a) darius rating simone'
 
 Run with `pytest tests/test_notifications.py`.
 
+---
+
+## Issue #3 — The same song keeps showing up twice in search
+
+*(This entry goes last because its root cause has a subtle version-dependent nuance I want to explain fully.)*
+
+**How I reproduced it.** Route `GET /songs/search?q=...` → `search_songs`. Following the hint that "the bug is conditional," I searched for songs with different tag counts. The condition that triggers it is **a song with 2+ tags**: the query left-joins `song_tags`, and the join emits one row per matching tag. Songs with 0 or 1 tags produce 1 row (fine); a song with 3 tags produces 3 rows. To *see* the duplication I bypassed the ORM's uniquing and ran the underlying SQL directly:
+`SELECT COUNT(*) FROM song LEFT JOIN song_tags ... WHERE title LIKE '%Crown Heights%'` → **3 rows** for the 3-tag song. That is the "second code path": every extra tag is another joined row for the same song.
+
+**How I found the root cause — and an important nuance.** Reading `search_songs`, the `.outerjoin(song_tags, Song.id == song_tags.c.song_id)` is the only thing that could multiply rows, and nothing in the function uses the joined columns — `to_dict()` reads tags through the `Song.tags` relationship, not through this join. So the join is pure dead weight whose *only* effect is row multiplication. The nuance I verified myself (and which the AI's first summary got half-wrong): with the pinned **SQLAlchemy 2.0 legacy `Query.all()`**, a query for a single full entity is automatically de-duplicated by identity, so `search_songs("Crown Heights")` currently returns 1 row *despite* the 3-row join. The duplication is therefore **latent** here — real at the SQL layer (proven above), but masked by ORM uniquing. That masking is fragile: it disappears the moment the code moves to `select()` / `.scalars()` / `.unique()` or a future ORM version, or if the query selected additional columns. Relying on it is a bug waiting to surface.
+
+**The root cause.** `search_songs` joined `song_tags` for no functional reason. The join produces one result row per (song, tag) pair, so any song with more than one tag is represented multiple times in the raw result set. The intended output is one entry per matching song, with its tags nested — which the `song.tags` relationship already provides without any join.
+
+**My fix and side-effect check.** Removed the `.outerjoin(song_tags, ...)` entirely (and the now-unused `Tag`/`song_tags` imports), leaving a plain `title/artist ILIKE` filter over `Song`. This eliminates the duplicate-row source at the SQL level rather than papering over it with `.distinct()` or relying on ORM uniquing. After the fix, `search_songs` for a 3-tag song, a 1-tag song, and a 0-tag song each return exactly 1 result, and each still carries its full `tags` list (loaded via the relationship). Side-effect check: all `tests/test_search.py` cases pass — matching search, no-match empty result, and the no-duplicate assertions for 0/1/3-tag songs — and the full `pytest tests/` run (16 tests) is green.
+
+---
+
+## Summary
+
+All **5** issues fixed, each as its own `fix:` commit on `bugfix/mixtape`, plus a new regression test suite for Issue #4. `pytest tests/` → 16 passed.
+
+
 
