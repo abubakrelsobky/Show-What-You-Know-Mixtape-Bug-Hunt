@@ -76,4 +76,14 @@ All bugs were reproduced against the seeded DB / test suite before any code chan
 
 ## Root Cause Analysis
 
-<!-- RCA entries added per-fix below -->
+### Issue #1 — My listening streak keeps resetting
+
+**How I reproduced it.** Ran the existing suite: `pytest tests/test_streaks.py::test_streak_increments_on_sunday` failed with `assert 1 == 2`. The test listens on Saturday `2024-06-15` then Sunday `2024-06-16` and expects the streak to go 1 → 2; instead it stayed at 1. So *any* streak update whose day is a Sunday was being treated as a reset rather than a continuation.
+
+**How I found the root cause.** Route path `POST /songs/<id>/listen` → `record_listening_event` → `update_listening_streak` in `services/streak_service.py`. Reading `update_listening_streak`, the consecutive-day branch was `elif days_since_last == 1 and today.weekday() != 6:`. The `today.weekday() != 6` conjunct jumped out — I confirmed with the assistant and by checking the calendar that `datetime.weekday()` returns `6` for Sunday. That was the moment it was clearly the cause, not just suspicious: the branch that *extends* the streak was explicitly excluded whenever today is Sunday, so on Sundays execution always fell through to the `else`, which resets to 1.
+
+**The root cause.** `datetime.weekday()` maps Monday=0 … Sunday=6. The condition `days_since_last == 1 and today.weekday() != 6` means "extend the streak only if yesterday was the last listen **and today is not Sunday**." There is no business reason a streak shouldn't continue into a Sunday — the `!= 6` check was spurious. When a user listened on consecutive days and the second day landed on a Sunday, `days_since_last == 1` was true but `today.weekday() != 6` was false, so the whole `elif` was false and the streak reset to 1 instead of incrementing.
+
+**My fix and side-effect check.** Removed the `and today.weekday() != 6` conjunct so the branch is simply `elif days_since_last == 1:`. A consecutive day now always extends the streak regardless of weekday. Side-effect check: re-ran the full `tests/test_streaks.py` — all 5 pass, including the same-day no-double-count case (`days_since_last == 0` still returns early) and the skipped-day reset case (`days_since_last > 1` still hits the `else`). Both sides of the day boundary remain correct; only the erroneous Sunday exclusion is gone.
+
+
