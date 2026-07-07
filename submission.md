@@ -162,5 +162,18 @@ Run with `pytest tests/test_notifications.py`.
 
 All **5** issues fixed, each as its own `fix:` commit on `bugfix/mixtape`, plus a new regression test suite for Issue #4. `pytest tests/` → 16 passed.
 
+### `git log --oneline` (branch `bugfix/mixtape`)
+
+![git log --oneline on bugfix/mixtape](git-log-screenshot.png)
+
+```
+b1c647f fix: stop duplicating multi-tag songs in search results
+4cb7d85 fix: notify song sharer when their song is rated
+6de11dc fix: narrow Friends Listening Now window from 24h to 30 min
+de93fe2 fix: return all playlist songs instead of dropping the last one
+6add80f fix: remove spurious Sunday exclusion from streak increment
+a2fc6a4 docs: add codebase map and reproduction summary
+```
+
 
 
