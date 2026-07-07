@@ -86,4 +86,14 @@ All bugs were reproduced against the seeded DB / test suite before any code chan
 
 **My fix and side-effect check.** Removed the `and today.weekday() != 6` conjunct so the branch is simply `elif days_since_last == 1:`. A consecutive day now always extends the streak regardless of weekday. Side-effect check: re-ran the full `tests/test_streaks.py` — all 5 pass, including the same-day no-double-count case (`days_since_last == 0` still returns early) and the skipped-day reset case (`days_since_last > 1` still hits the `else`). Both sides of the day boundary remain correct; only the erroneous Sunday exclusion is gone.
 
+### Issue #5 — The last song in a playlist never shows up
+
+**How I reproduced it.** `pytest tests/test_playlists.py::test_playlist_returns_all_songs` failed: a 5-song playlist returned only 4 songs. `test_playlist_returns_songs_in_order` also failed because it expected `["Track 1" … "Track 5"]` but got `["Track 1" … "Track 4"]`. I confirmed against the seeded DB too — the last-position song was consistently missing.
+
+**How I found the root cause.** Route `GET /playlists/<id>/songs` → `get_playlist_songs` in `services/playlist_service.py`. The query itself is correct — it joins `playlist_entries`, filters by playlist, and orders by `position` ascending. The bug was in the very last line: the return statement sliced the ordered list with `songs[:-1]`, which drops the final element.
+
+**The root cause.** `return [song.to_dict() for song in songs[:-1]]` — the `[:-1]` slice returns every element *except the last*. Because the query is ordered ascending by `position`, "the last element" is always the highest-position (most recently ordered) song, so the final song in every non-empty playlist was silently omitted. The function's own docstring says "returns all songs in the playlist," so the slice directly contradicts the intended behavior.
+
+**My fix and side-effect check.** Changed `songs[:-1]` to `songs` so all rows are returned. Side-effect check: re-ran `tests/test_playlists.py` — all 3 pass, including `test_empty_playlist_returns_empty_list` (an empty playlist now correctly returns `[]`; note the old `[:-1]` on an empty list also happened to yield `[]`, so the empty case was never the failing one — only non-empty playlists lost a song). Ordering is preserved since I did not touch the `ORDER BY position`.
+
 
