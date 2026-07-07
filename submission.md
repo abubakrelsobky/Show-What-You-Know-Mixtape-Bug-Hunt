@@ -106,4 +106,39 @@ All bugs were reproduced against the seeded DB / test suite before any code chan
 
 **My fix and side-effect check.** Changed `RECENT_THRESHOLD` to `timedelta(minutes=30)`, matching the seed data's stated "past 30 minutes" intent for the live feed. After the fix: kenji's feed returns **0** (nova's 122-min event is correctly excluded), while nova's feed still returns its 3 friends whose events are 18/23/28 min old — i.e. the genuinely-recent entries on the *near* side of the boundary are retained. Side-effect check: `get_activity_feed` is untouched and still returns the most-recent-N history regardless of age, so the "recent activity" view keeps working; only the live feed tightened.
 
+### Issue #4 — Notified when a friend added my song to a playlist, but not when they rated it
+
+**How I reproduced it.** Drove the services directly against the seeded DB: `rate_song(darius, <a song shared by simone>, 5)`, then `get_notifications(simone)`. Simone's notification count stayed at **0**, and no `song_rated` entry ever appeared — confirming the reported asymmetry. By contrast `add_to_playlist(...)` on the same data *does* create a `song_added_to_playlist` notification, so the notification plumbing itself works.
+
+**How I found the root cause.** Route `POST /songs/<id>/rate` → `rate_song` in `services/notification_service.py`. Following the hint that this is *architectural, not a typo*, I read `add_to_playlist` and `rate_song` line-by-line side by side. `add_to_playlist` ends with a "notify the sharer unless they did it themselves" block that calls `create_notification`. `rate_song` performs the write (`existing.score = score` / new `Rating` + `commit`) and then simply `return rating` — it never calls `create_notification` at all. The two interaction handlers live in the same file but only one implements the notify step; that missing step is the root cause.
+
+**The root cause.** `rate_song` had no notification logic whatsoever. It correctly upserts the `Rating` and commits, but the "notify the song's original sharer" responsibility that `add_to_playlist` fulfills was never implemented for ratings. So rating a song was silently invisible to the sharer.
+
+**My fix and side-effect check.** After the commit that saves the rating, I added the same guarded notify block used by `add_to_playlist`:
+
+```python
+if song.shared_by != user_id:
+    create_notification(
+        user_id=song.shared_by,
+        notification_type="song_rated",
+        body=f"{rater.username} rated your song '{song.title}' {score}/5.",
+    )
+```
+
+I placed it *after* the `db.session.commit()` so the rating is durably persisted before the notification is created (matching `add_to_playlist`, and `create_notification` commits its own transaction). Both the `song` and `rater` objects are already loaded/validated earlier in the function, so no extra queries were needed. The `song.shared_by != user_id` guard mirrors `add_to_playlist` so a user rating their *own* song isn't notified.
+
+Side-effect check: verified against the seeded DB that (a) darius rating simone's song now yields exactly one `song_rated` notification with the expected body, (b) simone rating her *own* song yields zero notifications, and (c) re-rating (score update path) still notifies. I also added a new regression suite `tests/test_notifications.py` (see below) covering all three cases; the whole `pytest tests/` run stays green.
+
+---
+
+## Stretch: Regression Test
+
+`tests/test_notifications.py` is a new suite I wrote specifically for Issue #4 — there was no notification test before. It would have caught the bug at introduction:
+
+- `test_rating_a_song_notifies_the_sharer` — asserts the sharer's notification count increases by 1 and the newest notification is `type == "song_rated"`. Against the pre-fix code this fails with delta `0`.
+- `test_rating_your_own_song_does_not_notify` — guards the `song.shared_by != user_id` condition so a future change can't start self-notifying.
+- `test_updating_a_rating_still_notifies` — covers the `existing` (re-rate/update) branch, which is easy to miss when adding the notify call only to the insert path.
+
+Run with `pytest tests/test_notifications.py`.
+
 
